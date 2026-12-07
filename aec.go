@@ -201,6 +201,9 @@ func (d *Decoder) DecodeAll() ([]uint32, error) {
 					// Zero-block.
 					const ros = 5
 					fs := br.readFS()
+					if br.underflow {
+						break
+					}
 					zeroBlocks := fs + 1
 					if zeroBlocks == ros {
 						// Fill-to-boundary: clamp by both segment (64-block)
@@ -246,6 +249,9 @@ func (d *Decoder) DecodeAll() ([]uint32, error) {
 				}
 				for i < p.BlockSize && len(out) < p.NumValues {
 					gamma := br.readFS()
+					if br.underflow {
+						break
+					}
 					if gamma >= seTableSize {
 						return nil, fmt.Errorf("aec: SE gamma %d out of range", gamma)
 					}
@@ -288,7 +294,17 @@ func (d *Decoder) DecodeAll() ([]uint32, error) {
 					n = rem
 				}
 				for i := 0; i < n; i++ {
-					out = append(out, uint32(br.readFS())<<k)
+					fs := br.readFS()
+					if fs > int(xmax>>k) { // fs<<k would exceed BitsPerSample (and could wrap uint32)
+						if br.underflow {
+							break
+						}
+						return nil, fmt.Errorf("aec: split-sample FS %d with k=%d exceeds %d-bit range", fs, k, p.BitsPerSample)
+					}
+					out = append(out, uint32(fs)<<k)
+				}
+				if br.underflow {
+					break
 				}
 				for i := n; i < codedInBlock; i++ {
 					br.readFS()
@@ -303,17 +319,18 @@ func (d *Decoder) DecodeAll() ([]uint32, error) {
 		}
 
 		// Postprocessor: inverse mapper + inverse predictor.
-		if preprocess {
-			inversePreprocess(out[rsiStart:], xmax)
-		} else if !br.underflow && p.BitsPerSample < 32 {
-			// Without the inverse mapper's clamp a corrupt split block can
-			// yield samples wider than BitsPerSample; libaec rejects most
-			// of these (AEC_DATA_ERROR) and truncates the rest.
+		// A corrupt split block can yield mapped values wider than
+		// BitsPerSample; libaec rejects most of these (AEC_DATA_ERROR) and
+		// truncates the rest. Check before the inverse mapper masks them.
+		if !br.underflow && p.BitsPerSample < 32 {
 			for i, v := range out[rsiStart:] {
 				if v > xmax {
 					return nil, fmt.Errorf("aec: sample %d (%d) exceeds %d-bit range", rsiStart+i, v, p.BitsPerSample)
 				}
 			}
+		}
+		if preprocess {
+			inversePreprocess(out[rsiStart:], xmax)
 		}
 	}
 

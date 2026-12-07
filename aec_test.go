@@ -1053,3 +1053,46 @@ func TestStreamingEmptyReader(t *testing.T) {
 		t.Fatalf("%d empty reads before giving up", r.calls)
 	}
 }
+
+// Truncation inside a zero-block / SE FS must report EOF, not the overrun /
+// gamma-range error the partial run length would otherwise trigger.
+func TestTruncatedZeroBlockAndSEReportEOF(t *testing.T) {
+	for _, sub := range []uint64{0, 1} { // 0 = zero-block, 1 = second extension
+		w := &bitWriter{}
+		w.write(0b000, 3) // id=0
+		w.write(sub, 1)
+		w.write(0, 200) // unterminated FS (> RSI blocks and > seTableSize)
+		_, err := Decode(w.bytes(), Params{BitsPerSample: 8, BlockSize: 16, RSI: 1, NumValues: 16})
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("sub=%d: want io.ErrUnexpectedEOF, got %v", sub, err)
+		}
+	}
+}
+
+// Split-sample values wider than BitsPerSample (including FS<<k wrapping
+// uint32) are data errors with and without preprocessing.
+func TestSplitOutOfRangePreprocessed(t *testing.T) {
+	for _, c := range []struct{ bps, idLen, id, fs int }{
+		{8, 3, 2, 200}, // 400 > 255, the inverse mapper's mask would hide it
+		{32, 5, 30, 8}, // 8<<29 wraps to 0 in uint32
+		{16, 4, 14, 8}, // k=13: 8<<13 > 65535
+		{17, 5, 20, 1}, // k=19 >= BitsPerSample
+	} {
+		for _, flags := range []int{0, FlagPreprocess} {
+			w := &bitWriter{}
+			w.write(uint64(c.id), c.idLen)
+			if flags&FlagPreprocess != 0 {
+				w.write(0, c.bps) // reference sample
+			}
+			for range c.fs {
+				w.write(0, 1)
+			}
+			w.write(0xFF, 8) // terminates the first FS, then seven FS = 0
+			w.write(0, 8*(c.id-1))
+			_, err := Decode(w.bytes(), Params{BitsPerSample: c.bps, BlockSize: 8, RSI: 1, Flags: flags, NumValues: 8})
+			if err == nil {
+				t.Errorf("%+v flags=%v: want out-of-range error, got nil", c, flags)
+			}
+		}
+	}
+}
